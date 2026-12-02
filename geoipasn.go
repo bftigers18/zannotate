@@ -18,10 +18,11 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
-	"github.com/oschwald/geoip2-golang"
+	"github.com/oschwald/maxminddb-golang/v2"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -40,7 +41,7 @@ type GeoIPASNAnnotatorFactory struct {
 
 type GeoIPASNAnnotator struct {
 	Factory          *GeoIPASNAnnotatorFactory
-	Reader           *geoip2.Reader
+	Reader           *maxminddb.Reader
 	Id               int
 	datasetBuildDate string
 }
@@ -82,27 +83,32 @@ func (fact *GeoIPASNAnnotatorFactory) Close() error {
 }
 
 func (anno *GeoIPASNAnnotator) Initialize() error {
+	var db *maxminddb.Reader
+	var err error
 	switch anno.Factory.Mode {
 	case "memory":
-		bytes, err := os.ReadFile(anno.Factory.Path)
+		var contents []byte
+		contents, err = os.ReadFile(anno.Factory.Path)
 		if err != nil {
 			return fmt.Errorf("unable to open maxmind geoIP ASN database (memory): %w", err)
 		}
-		db, err := geoip2.FromBytes(bytes)
-		if err != nil {
-			return fmt.Errorf("unable to parse maxmind geoIP ASN database: %w", err)
-		}
-		anno.Reader = db
+		db, err = maxminddb.OpenBytes(contents)
 	case "mmap":
-		db, err := geoip2.Open(anno.Factory.Path)
-		if err != nil {
-			return fmt.Errorf("unable to load maxmind geoIP ASN database: %w", err)
-		}
-		anno.Reader = db
+		db, err = maxminddb.Open(anno.Factory.Path)
 	default:
 		return fmt.Errorf("unrecognized geoIP ASN mode: %s", anno.Factory.Mode)
 	}
-	epoch := uint64(anno.Reader.Metadata().BuildEpoch)
+	if err != nil {
+		return fmt.Errorf("unable to load maxmind geoIP ASN database: %w", err)
+	}
+	switch db.Metadata.DatabaseType {
+	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)", "GeoIP2-ISP", "GeoIP2-Precision-ISP":
+	default:
+		_ = db.Close()
+		return fmt.Errorf("database type %q does not support ASN lookups", db.Metadata.DatabaseType)
+	}
+	anno.Reader = db
+	epoch := uint64(db.Metadata.BuildEpoch)
 	if epoch > 0 && epoch <= 253402300799 {
 		anno.datasetBuildDate = time.Unix(int64(epoch), 0).UTC().Format(time.DateOnly)
 	}
@@ -114,22 +120,27 @@ func (anno *GeoIPASNAnnotator) GetFieldName() string {
 }
 
 func (anno *GeoIPASNAnnotator) Annotate(ip net.IP) interface{} {
-	record, err := anno.Reader.ASN(ip)
-	return geoASNOutput(record, err, anno.datasetBuildDate)
-}
-
-func geoASNOutput(record *geoip2.ASN, err error, buildDate string) *GeoIPASNOutput {
-	output := &GeoIPASNOutput{DatasetBuildDate: buildDate}
-	switch {
-	case err != nil || record == nil:
-		output.Status = "lookup_error"
-	case record.AutonomousSystemNumber == 0:
-		output.Status = "miss"
-	default:
-		output.Status = "match"
-		output.ASN = record.AutonomousSystemNumber
-		output.ASNOrg = record.AutonomousSystemOrganization
+	output := &GeoIPASNOutput{Status: "lookup_error", DatasetBuildDate: anno.datasetBuildDate}
+	address, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return output
 	}
+	result := anno.Reader.Lookup(address.Unmap())
+	if result.Err() != nil {
+		return output
+	}
+	if !result.Found() {
+		output.Status = "miss"
+		return output
+	}
+	var record struct {
+		Number       uint32 `maxminddb:"autonomous_system_number"`
+		Organization string `maxminddb:"autonomous_system_organization"`
+	}
+	if err := result.Decode(&record); err != nil || record.Number == 0 {
+		return output
+	}
+	output.Status, output.ASN, output.ASNOrg = "match", uint(record.Number), record.Organization
 	return output
 }
 
