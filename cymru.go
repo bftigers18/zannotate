@@ -45,6 +45,7 @@ type ASNLookup struct {
 
 // CymruResult stores the format for the result from the Cymru annotator
 type CymruResult struct {
+	Status          string              `json:"status,omitempty"`
 	OriginASNs      []uint32            `json:"origin_asns,omitempty"`
 	PeerASNs        []uint32            `json:"peer_asns,omitempty"`
 	ASNLookup       []*ASNLookup        `json:"asn_details,omitempty"` // both Peer and Origin ASN Details
@@ -244,22 +245,7 @@ func (a *CymruAnnotatorFactory) Initialize(_ *GlobalConf) error {
 	if err != nil {
 		return fmt.Errorf("could not create lru cache: %w", err)
 	}
-	if len(strings.TrimSpace(a.RawResolvers)) > 0 {
-		for _, resolver := range strings.Split(a.RawResolvers, ",") {
-			trimmed := strings.TrimSpace(resolver)
-			ip := net.ParseIP(trimmed)
-			if ip == nil {
-				return fmt.Errorf("failed to parse dns server IP address: %s", trimmed)
-			}
-			ns := zdns.NameServer{IP: ip, Port: 53}
-			if ip.To4() != nil {
-				a.zdnsConfig.ExternalNameServersV4 = append(a.zdnsConfig.ExternalNameServersV4, ns)
-			} else {
-				a.zdnsConfig.ExternalNameServersV6 = append(a.zdnsConfig.ExternalNameServersV6, ns)
-			}
-		}
-	}
-	return nil
+	return configureExternalResolvers(a.zdnsConfig, a.RawResolvers)
 }
 
 func (a *CymruAnnotatorFactory) GetWorkers() int {
@@ -322,6 +308,9 @@ func (a *CymruAnnotator) zdnsTXTLookup(ctx context.Context, host string) ([]stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to lookup host %s with status %s: %w", host, status, err)
 	}
+	if status != zdns.StatusNoError || res == nil {
+		return nil, fmt.Errorf("failed to lookup host %s with status %s", host, status)
+	}
 	for _, answer := range res.Answers {
 		if castAns, ok := answer.(zdns.Answer); ok && castAns.Type == "TXT" {
 			txts = append(txts, castAns.Answer)
@@ -339,7 +328,7 @@ func (a *CymruAnnotator) GetFieldName() string {
 }
 
 // Annotate performs a Cymru data lookup for the given IP address and returns the results.
-// If an error occurs or a lookup fails, it returns nil
+// A lookup failure is reported separately from a record miss.
 func (a *CymruAnnotator) Annotate(ip net.IP) interface{} {
 	log.Debugf("IP (%s)in URL form: %s", ip.String(), convertIPToDNSFormat(ip))
 	ctx, cancelFn := context.WithTimeout(context.Background(), time.Duration(a.Factory.timeoutSecs)*time.Second)
@@ -357,7 +346,7 @@ func (a *CymruAnnotator) Annotate(ip net.IP) interface{} {
 			return CymruResult{}
 		} else if err != nil {
 			log.Debugf("error fetching cymru origin details for ip %s: %v", ip.String(), err)
-			return CymruResult{}
+			return CymruResult{Status: "lookup_error"}
 		}
 	}
 	if a.Factory.queryPeerASN {
@@ -368,7 +357,7 @@ func (a *CymruAnnotator) Annotate(ip net.IP) interface{} {
 			return CymruResult{}
 		} else if err != nil {
 			log.Debugf("error fetching cymru peer details for ip %s: %v", ip.String(), err)
-			return CymruResult{}
+			return CymruResult{Status: "lookup_error"}
 		}
 	}
 	if len(result.PeerASNs) == 0 && len(result.OriginASNs) == 0 {
@@ -389,7 +378,7 @@ func (a *CymruAnnotator) Annotate(ip net.IP) interface{} {
 				return CymruResult{}
 			} else if err != nil {
 				log.Debugf("error fetching cymru ASN details for ip %s: %v", ip.String(), err)
-				return CymruResult{}
+				return CymruResult{Status: "lookup_error"}
 			}
 		}
 	}

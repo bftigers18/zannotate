@@ -19,14 +19,17 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/oschwald/geoip2-golang"
 	log "github.com/sirupsen/logrus"
 )
 
 type GeoIPASNOutput struct {
-	ASN    uint   `json:"asn,omitempty"`
-	ASNOrg string `json:"org,omitempty"`
+	ASN              uint   `json:"asn,omitempty"`
+	ASNOrg           string `json:"org,omitempty"`
+	Status           string `json:"status"`
+	DatasetBuildDate string `json:"dataset_build_date,omitempty"`
 }
 
 type GeoIPASNAnnotatorFactory struct {
@@ -36,9 +39,10 @@ type GeoIPASNAnnotatorFactory struct {
 }
 
 type GeoIPASNAnnotator struct {
-	Factory *GeoIPASNAnnotatorFactory
-	Reader  *geoip2.Reader
-	Id      int
+	Factory          *GeoIPASNAnnotatorFactory
+	Reader           *geoip2.Reader
+	Id               int
+	datasetBuildDate string
 }
 
 func (fact *GeoIPASNAnnotatorFactory) GroupName() string { return "GeoASN" }
@@ -98,6 +102,10 @@ func (anno *GeoIPASNAnnotator) Initialize() error {
 	default:
 		return fmt.Errorf("unrecognized geoIP ASN mode: %s", anno.Factory.Mode)
 	}
+	epoch := uint64(anno.Reader.Metadata().BuildEpoch)
+	if epoch > 0 && epoch <= 253402300799 {
+		anno.datasetBuildDate = time.Unix(int64(epoch), 0).UTC().Format(time.DateOnly)
+	}
 	return nil
 }
 
@@ -107,13 +115,22 @@ func (anno *GeoIPASNAnnotator) GetFieldName() string {
 
 func (anno *GeoIPASNAnnotator) Annotate(ip net.IP) interface{} {
 	record, err := anno.Reader.ASN(ip)
-	if err != nil {
-		return &GeoIPASNOutput{}
+	return geoASNOutput(record, err, anno.datasetBuildDate)
+}
+
+func geoASNOutput(record *geoip2.ASN, err error, buildDate string) *GeoIPASNOutput {
+	output := &GeoIPASNOutput{DatasetBuildDate: buildDate}
+	switch {
+	case err != nil || record == nil:
+		output.Status = "lookup_error"
+	case record.AutonomousSystemNumber == 0:
+		output.Status = "miss"
+	default:
+		output.Status = "match"
+		output.ASN = record.AutonomousSystemNumber
+		output.ASNOrg = record.AutonomousSystemOrganization
 	}
-	return &GeoIPASNOutput{
-		ASN:    record.AutonomousSystemNumber,
-		ASNOrg: record.AutonomousSystemOrganization,
-	}
+	return output
 }
 
 func (anno *GeoIPASNAnnotator) Close() error {

@@ -325,8 +325,10 @@ echo "171.67.71.209" | zannotate --geoasn --geoasn-database=/path-to-asn-file.mm
 ```
 
 ```json
-{"ip":"171.67.71.209","geoasn":{"asn":32,"org":"STANFORD"}}
+{"ip":"171.67.71.209","geoasn":{"asn":32,"org":"STANFORD","status":"match"}}
 ```
+
+GeoASN reports `match`, `miss`, or `lookup_error`. When the database contains a build timestamp, `dataset_build_date` gives its UTC date.
 
 ### RDAP (WHOIS successor)
 
@@ -416,6 +418,8 @@ echo "1.1.1.1" | zannotate --routing --routing-mrt-file=/tmp/rib.20250923.1200
 ```json
 {"ip":"1.1.1.1","routing":{"prefix":"1.1.1.0/24","asn":13335,"path":[3561,209,3356,13335]}}
 ```
+
+A matching route also includes `dataset_sha256`, the SHA-256 digest of the MRT input.
 
 ### Spur IP Enrichment + Intelligence
 

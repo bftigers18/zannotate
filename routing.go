@@ -15,8 +15,11 @@
 package zannotate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 
@@ -29,13 +32,19 @@ type RoutingAnnotatorFactory struct {
 	ASNamesPath      string
 	ASDataPath       string
 
-	rlt *zrouting.RoutingLookupTree
+	rlt           *zrouting.RoutingLookupTree
+	datasetSHA256 string
 }
 
 type RoutingAnnotator struct {
 	Factory *RoutingAnnotatorFactory
 	rlt     *zrouting.RoutingLookupTree
 	Id      int
+}
+
+type routingAnnotation struct {
+	*zrouting.RoutingOutput
+	DatasetSHA256 string `json:"dataset_sha256"`
 }
 
 // Routing Annotator Factory (Global)
@@ -65,9 +74,16 @@ func (a *RoutingAnnotatorFactory) Initialize(_ *GlobalConf) error {
 	if err != nil {
 		return err
 	}
-	if err = a.rlt.PopulateFromMRT(f); err != nil {
+	defer f.Close()
+	digest := sha256.New()
+	source := io.TeeReader(f, digest)
+	if err = a.rlt.PopulateFromMRT(source); err != nil {
 		return fmt.Errorf("failed to populate routing table from MRT: %w", err)
 	}
+	if _, err := io.Copy(io.Discard, source); err != nil {
+		return fmt.Errorf("failed to read routing table: %w", err)
+	}
+	a.datasetSHA256 = hex.EncodeToString(digest.Sum(nil))
 	return nil
 }
 
@@ -95,10 +111,10 @@ func (a *RoutingAnnotator) GetFieldName() string {
 
 func (a *RoutingAnnotator) Annotate(ip net.IP) interface{} {
 	ret, err := a.rlt.Get(ip)
-	if err != nil {
+	if err != nil || ret == nil {
 		return nil
 	}
-	return ret
+	return &routingAnnotation{RoutingOutput: ret, DatasetSHA256: a.Factory.datasetSHA256}
 }
 
 func (a *RoutingAnnotator) Close() error {

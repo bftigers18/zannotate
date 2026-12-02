@@ -15,6 +15,7 @@
 package zannotate
 
 import (
+	"errors"
 	"net"
 	"reflect"
 	"testing"
@@ -30,24 +31,22 @@ func TestGeoIPASNAnnotator(t *testing.T) {
 			testName: "Positive Test Case, IPv4",
 			ipAddr:   net.ParseIP("1.1.1.1"),
 			expectedResult: &GeoIPASNOutput{
-				ASN:    13335,
-				ASNOrg: "CLOUDFLARENET",
+				ASN: 13335, ASNOrg: "CLOUDFLARENET", Status: "match",
 			},
 		}, {
 			testName: "Positive Test Case, IPv6",
 			ipAddr:   net.ParseIP("2606:4700:4700::1111"),
 			expectedResult: &GeoIPASNOutput{
-				ASN:    13335,
-				ASNOrg: "CLOUDFLARENET",
+				ASN: 13335, ASNOrg: "CLOUDFLARENET", Status: "match",
 			},
 		}, {
 			testName:       "Negative Test Case, Invalid IP",
 			ipAddr:         net.ParseIP("999.999.999.999"),
-			expectedResult: &GeoIPASNOutput{},
+			expectedResult: &GeoIPASNOutput{Status: "lookup_error"},
 		}, {
 			testName:       "Negative Test Case, Private IP",
 			ipAddr:         net.ParseIP("127.0.0.1"),
-			expectedResult: &GeoIPASNOutput{},
+			expectedResult: &GeoIPASNOutput{Status: "miss"},
 		},
 	}
 	factory := &GeoIPASNAnnotatorFactory{
@@ -65,13 +64,23 @@ func TestGeoIPASNAnnotator(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to initialize annotator: %v", err)
 			}
+			t.Cleanup(func() { _ = annotator.Close() })
 			result := annotator.Annotate(tt.ipAddr)
-			if tt.expectedResult == nil && result == nil {
-				return // pass
+			actual := result.(*GeoIPASNOutput)
+			if actual.DatasetBuildDate == "" {
+				t.Fatal("expected the fixture database build date")
 			}
-			if !reflect.DeepEqual(result, tt.expectedResult) {
-				t.Errorf("Annotating IP %s gave = %v; expected: %v", tt.ipAddr, result, tt.expectedResult)
+			tt.expectedResult.DatasetBuildDate = actual.DatasetBuildDate
+			if !reflect.DeepEqual(actual, tt.expectedResult) {
+				t.Errorf("Annotating IP %s gave = %v; expected: %v", tt.ipAddr, actual, tt.expectedResult)
 			}
 		})
+	}
+}
+
+func TestGeoIPASNReaderError(t *testing.T) {
+	got := geoASNOutput(nil, errors.New("fixture read error"), "2026-01-01")
+	if got.Status != "lookup_error" || got.ASN != 0 || got.ASNOrg != "" || got.DatasetBuildDate != "2026-01-01" {
+		t.Fatalf("unexpected lookup error result: %+v", got)
 	}
 }

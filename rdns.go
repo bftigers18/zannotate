@@ -29,6 +29,7 @@ import (
 
 type RDNSOutput struct {
 	DomainNames []string `json:"domain_names,omitempty"`
+	Status      string   `json:"status,omitempty"`
 }
 
 type RDNSAnnotatorFactory struct {
@@ -58,33 +59,7 @@ func (a *RDNSAnnotatorFactory) MakeAnnotator(i int) Annotator {
 func (a *RDNSAnnotatorFactory) Initialize(_ *GlobalConf) error {
 	a.zdnsConfig = zdns.NewResolverConfig()
 	a.zdnsConfig.NetworkTimeout = time.Second * 5
-	if len(strings.TrimSpace(a.RawResolvers)) > 0 {
-		// Parse and Validate the User-Specified Resolvers
-		// 1. split on comma
-		resolvers := strings.Split(a.RawResolvers, ",")
-		// 2. trim whitespace
-		for _, resolver := range resolvers {
-			trimmedString := strings.TrimSpace(resolver)
-			// 3. validate IP
-			ip := net.ParseIP(trimmedString)
-			if ip == nil {
-				return fmt.Errorf("failed to parse dns server IP address: %s", trimmedString)
-			}
-			// 4. Differentiate between IPv4 and IPv6
-			ns := zdns.NameServer{
-				IP:         ip,
-				Port:       53,
-				DomainName: "",
-			}
-			if ip.To4() != nil {
-				a.zdnsConfig.ExternalNameServersV4 = append(a.zdnsConfig.ExternalNameServersV4, ns)
-			} else {
-				a.zdnsConfig.ExternalNameServersV6 = append(a.zdnsConfig.ExternalNameServersV6, ns)
-			}
-		}
-	}
-
-	return nil
+	return configureExternalResolvers(a.zdnsConfig, a.RawResolvers)
 }
 
 func (a *RDNSAnnotatorFactory) GetWorkers() int {
@@ -122,7 +97,7 @@ func (a *RDNSAnnotator) GetFieldName() string {
 }
 
 // Annotate performs a reverse DNS lookup for the given IP address and returns the results.
-// If an error occurs or a lookup fails, it returns nil
+// A lookup failure is reported separately from an empty answer.
 func (a *RDNSAnnotator) Annotate(ip net.IP) interface{} {
 	q := zdns.Question{
 		Type:  dns.TypePTR,
@@ -130,18 +105,25 @@ func (a *RDNSAnnotator) Annotate(ip net.IP) interface{} {
 		Name:  ip.String(),
 	}
 	output := &RDNSOutput{}
-	res, _, status, err := a.zdnsResolver.ExternalLookup(context.Background(), &q, nil)
+	ctx := context.Background()
+	if a.Factory.timeoutSecs > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(a.Factory.timeoutSecs)*time.Second)
+		defer cancel()
+	}
+	res, _, status, err := a.zdnsResolver.ExternalLookup(ctx, &q, nil)
+	if status == zdns.StatusNXDomain {
+		return output
+	}
 	if err != nil {
 		log.Debug("encountered error when resolving rdns for ", ip.String(), ": ", err)
+		output.Status = "lookup_error"
 		return output
 	}
-	if status != zdns.StatusNoError {
+	if status != zdns.StatusNoError || res == nil {
 		log.Debug("could not resolve rdns for ", ip.String(), " with status: ", status)
+		output.Status = "lookup_error"
 		return output
-	}
-	if res == nil {
-		// this should never happen, but this will be more helpful than a panic
-		log.Fatalf("zdns returned a nil result without erroring, zannotate cannot continue")
 	}
 	output.DomainNames = make([]string, 0, len(res.Answers))
 	for _, answer := range res.Answers {
